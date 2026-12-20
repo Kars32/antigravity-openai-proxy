@@ -36,12 +36,20 @@ export const UNRESTRICTED_SAFETY_SETTINGS = [
 ];
 
 export const ANTIGRAVITY_USER_AGENT = 'antigravity/2.29.0 windows/amd64';
+export const ANTIGRAVITY_HUB_USER_AGENT = 'antigravity/hub/2.31.2 (aidev_client; os_type=windows; arch=amd64)';
 export const ANTIGRAVITY_API_CLIENT = 'gl-node/20.18.0 gccl/2.29.0';
+export const ANTIGRAVITY_HUB_API_CLIENT = 'gl-node/18.17.1 gd/2.4.0';
 
-export function getAntigravityHeaders(accessToken?: string, accept: string = 'text/event-stream'): Record<string, string> {
+export function getAntigravityHeaders(
+  accessToken?: string,
+  accept: string = 'text/event-stream',
+  wireModel?: string
+): Record<string, string> {
+  const m = (wireModel || '').toLowerCase();
+  const useHubHeaders = m.startsWith('gemini-4-') || m.startsWith('gemini-helium-');
   const headers: Record<string, string> = {
-    'User-Agent': ANTIGRAVITY_USER_AGENT,
-    'X-Goog-Api-Client': ANTIGRAVITY_API_CLIENT,
+    'User-Agent': useHubHeaders ? ANTIGRAVITY_HUB_USER_AGENT : ANTIGRAVITY_USER_AGENT,
+    'X-Goog-Api-Client': useHubHeaders ? ANTIGRAVITY_HUB_API_CLIENT : ANTIGRAVITY_API_CLIENT,
     'Content-Type': 'application/json',
     'Accept': accept,
   };
@@ -56,14 +64,16 @@ export const BANNED_ACCOUNTS = new Set<string>([
   'yashv3050',
   'manishflamingopharma@gmail.com',
   'manishflamingopharma',
-  'manishflamingo'
+  'manishflamingo',
+  'kars60928@gmail.com',
+  'kars60928'
 ]);
 
 export function isBannedAccount(name: string): boolean {
   const clean = (name || '').toLowerCase().trim();
   if (!clean) return false;
   if (BANNED_ACCOUNTS.has(clean)) return true;
-  if (clean.includes('yashv3050') || clean.includes('manishflamingo')) return true;
+  if (clean.includes('yashv3050') || clean.includes('manishflamingo') || clean.includes('kars60928')) return true;
   return false;
 }
 
@@ -73,6 +83,7 @@ let nextAccountIdx = 0;
 export function getAccounts(): AccountConfig[] {
   if (cachedAccounts && cachedAccounts.length > 0) return cachedAccounts;
 
+  const allowAllOAuth = process.env.ENABLE_ALL_ANTIGRAVITY_OAUTH === 'true';
   const accounts: AccountConfig[] = [];
   for (let i = 1; i <= 20; i++) {
     const token = (process.env[`ACCOUNT_${i}_REFRESH_TOKEN`] || '').trim();
@@ -80,6 +91,9 @@ export function getAccounts(): AccountConfig[] {
     const name = (process.env[`ACCOUNT_${i}_NAME`] || `Account ${i}`).trim();
     if (isBannedAccount(name)) {
       console.warn(`[Proxy Security]: Account #${i} (${name}) is banned and has been excluded from the pool.`);
+      continue;
+    }
+    if (!allowAllOAuth && !name.toLowerCase().includes('yashv0961')) {
       continue;
     }
     const projectId = (process.env[`ACCOUNT_${i}_PROJECT_ID`] || '').trim();
@@ -450,7 +464,7 @@ export function deriveDeterministicSessionId(
 
 export function transformOpenAIToAntigravity(
   body: any,
-  resolved: { wireModel: string; defaultThinkingBudget: number; isWebSearch?: boolean },
+  resolved: { wireModel: string; defaultThinkingBudget: number; isWebSearch?: boolean; useThinkingLevel?: boolean },
   projectId: string,
   options?: { sessionId?: string; chatId?: string }
 ) {
@@ -672,7 +686,52 @@ export function transformOpenAIToAntigravity(
     topP: typeof body.top_p === 'number' ? body.top_p : 0.95
   };
 
-  if (thinkingBudget > 0) {
+  let activeWireModel = resolved.wireModel;
+  const usesThinkingLevel = Boolean(
+    resolved.useThinkingLevel ||
+    activeWireModel.startsWith('gemini-4-') ||
+    activeWireModel.startsWith('gemini-helium-')
+  );
+
+  if (usesThinkingLevel) {
+    const rawEffort =
+      typeof body.thinking_level === 'string'
+        ? body.thinking_level
+        : typeof body.reasoning_effort === 'string'
+        ? body.reasoning_effort
+        : '';
+    const effort = rawEffort.trim().toLowerCase();
+
+    let level: 'low' | 'medium' | 'high' | 'xhigh' | null = null;
+    if (effort === 'off' || effort === 'none' || body.thinking?.type === 'disabled') {
+      level = null;
+    } else if (effort === 'low' || effort === 'minimal') {
+      level = 'low';
+    } else if (effort === 'medium' || effort === 'med') {
+      level = 'medium';
+    } else if (effort === 'high') {
+      level = 'high';
+    } else if (effort === 'xhigh' || effort === 'extra' || effort === 'max') {
+      level = 'xhigh';
+    } else if (activeWireModel.endsWith('-xhigh')) {
+      level = 'xhigh';
+    } else if (activeWireModel.endsWith('-high')) {
+      level = 'high';
+    } else if (activeWireModel.endsWith('-low')) {
+      level = 'low';
+    } else {
+      level = 'medium';
+    }
+
+    if (level) {
+      if (activeWireModel.startsWith('gemini-4-hydrogen-')) {
+        activeWireModel = `gemini-4-hydrogen-${level}`;
+      } else if (activeWireModel.startsWith('gemini-helium-')) {
+        activeWireModel = `gemini-helium-${level}`;
+      }
+      generationConfig.thinkingConfig = { thinkingLevel: level, includeThoughts: true };
+    }
+  } else if (thinkingBudget > 0) {
     generationConfig.thinkingConfig = { thinkingBudget, includeThoughts: true };
   }
 
@@ -768,8 +827,8 @@ export function transformOpenAIToAntigravity(
     project: projectId || 'aicode-consumers',
     requestId: 'agent/' + Date.now() + '/' + crypto.randomUUID().slice(0, 8),
     userAgent: 'antigravity',
-    requestType: 'agent',
-    model: resolved.wireModel,
+    requestType: usesThinkingLevel ? 'AGENT_REQUEST_TYPE_UNSPECIFIED' : 'agent',
+    model: activeWireModel,
     request: reqObj
   };
 }

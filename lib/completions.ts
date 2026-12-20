@@ -9,7 +9,6 @@ import {
   deriveDeterministicSessionId,
 } from './antigravity';
 import { resolveModel } from './models';
-import { resolveOpenCodeModel, executeOpenCodeCompletion } from './opencode';
 import {
   createGroundingCollector,
   recordGroundingMetadata,
@@ -20,6 +19,15 @@ const UPSTREAM_URLS = [
   'https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse',
   'https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse',
 ];
+
+const MAX_429_ACCOUNT_FAILOVERS = 2;
+
+function isGenuineRateLimit429(res: Response, errText: string): boolean {
+  if (res.headers.get('retry-after')) return true;
+  return /retryDelay|RATE_LIMIT_EXCEEDED|QUOTA_EXCEEDED|RESOURCE_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|No capacity available|quota/i.test(
+    errText
+  );
+}
 
 interface SearchQueryResult {
   summary: string;
@@ -127,15 +135,14 @@ export async function handleChatCompletions(req: NextRequest) {
     req.headers.get('chat-id') ||
     undefined;
 
-  const modelId = (body.model || 'gemini-3.7-flash').trim();
-  const openCodeResolved = resolveOpenCodeModel(modelId);
-  const resolved = openCodeResolved ? null : resolveModel(modelId);
+  const modelId = (body.model || 'gemini-4-hydrogen').trim();
+  const resolved = resolveModel(modelId);
 
-  if (!openCodeResolved && !resolved) {
+  if (!resolved) {
     return NextResponse.json(
       {
         error: {
-          message: `[Model Not Found]: '${modelId}' is not a valid or supported model on Antigravity Proxy. Supported models include: gemini-3.8-flash, gemini-3.8-flash-search, gemini-3.7-flash, gemini-3.7-flash-search, gemini-3.1-pro, gemini-3.1-pro-search, claude-sonnet-4-6, claude-opus-4-6-thinking, big-pickle, big-pickle-fast, beam-free, beam-free-fast, flint-40b-free, flint-40b-free-fast, mimo-v2.6-flash-free, mimo-v2.6-flash-free-fast, nemotron-3.5-super-vl-free, nemotron-3.5-super-vl-free-fast, nemotron-3.5-lightning-free, nemotron-3.5-lightning-free-fast, deepseek-v4.1-flash-free, deepseek-v4.1-flash-free-fast, glm-5.3-flash-free, glm-5.3-flash-free-fast, iceman-free, iceman-free-fast, inkling-2-small-free, inkling-2-small-free-fast.`,
+          message: `[Model Not Found]: '${modelId}' is not available on this proxy. Supported models: gemini-4-helium, gemini-4-helium-low, gemini-4-helium-medium, gemini-4-helium-high, gemini-4-helium-xhigh, gemini-4-hydrogen, gemini-4-hydrogen-low, gemini-4-hydrogen-medium, gemini-4-hydrogen-high, gemini-4-hydrogen-xhigh.`,
           type: 'invalid_request_error',
           param: 'model',
           code: 'model_not_found',
@@ -145,46 +152,8 @@ export async function handleChatCompletions(req: NextRequest) {
     );
   }
 
-  // OpenCode execution route
-  if (openCodeResolved) {
-    return executeOpenCodeCompletion({
-      body,
-      modelId,
-      resolvedModel: openCodeResolved,
-    });
-  }
-
   const stream = body.stream === true;
-  let accounts = getAccounts();
-
-  // Strictly pin models with targetAccount or isDedicatedCohort (e.g. gemini-4-argon, claude-opus-5-5, claude-sonnet-5-5)
-  // so they ONLY route through the designated account and never leak/failover to standard pool accounts.
-  if (resolved?.targetAccount || resolved?.isDedicatedCohort) {
-    const rawTarget = resolved.targetAccount || process.env.DEDICATED_COHORT_ACCOUNT || process.env.DEDICATED_COHORT_EMAIL || 'acc-8';
-    const targetLower = rawTarget.toLowerCase().trim();
-    const pinnedAccounts = accounts.filter(
-      a => a.name.toLowerCase() === targetLower ||
-           a.id.toLowerCase() === targetLower ||
-           (targetLower.startsWith('account_') && a.id.toLowerCase() === targetLower.replace('account_', 'acc-')) ||
-           (targetLower.startsWith('account_') && a.id.toLowerCase() === targetLower.replace('account_', 'acc_')) ||
-           a.id.toLowerCase() === 'acc-8' ||
-           a.id.toLowerCase() === 'acc_8' ||
-           (process.env.DEDICATED_COHORT_EMAIL && a.name.toLowerCase() === process.env.DEDICATED_COHORT_EMAIL.toLowerCase().trim())
-    );
-    if (pinnedAccounts.length === 0) {
-      return NextResponse.json(
-        {
-          error: {
-            message: `[Dedicated Account Required]: Model '${modelId}' is exclusively available on the new dedicated account (Slot #8), which is not yet linked or configured in environment variables. Run 'npm run auth-account 8' to authorize this account.`,
-            type: 'configuration_error',
-            code: 503
-          }
-        },
-        { status: 503, headers: { 'Access-Control-Allow-Origin': '*' } }
-      );
-    }
-    accounts = pinnedAccounts;
-  }
+  const accounts = getAccounts();
 
   if (accounts.length === 0) {
     return NextResponse.json(
@@ -253,6 +222,8 @@ export async function handleChatCompletions(req: NextRequest) {
     : orderedAccounts;
 
   const attemptLogs: { account: string; status: number; error: string }[] = [];
+  let rateLimitAccountAttempts = 0;
+  let abortPoolRotation = false;
 
   for (const account of accountsToTry) {
     try {
@@ -266,20 +237,34 @@ export async function handleChatCompletions(req: NextRequest) {
         try {
           const res = await fetch(upstreamUrl, {
             method: 'POST',
-            headers: getAntigravityHeaders(accessToken, 'text/event-stream'),
+            headers: getAntigravityHeaders(accessToken, 'text/event-stream', envelope.model),
             body: JSON.stringify(envelope),
           });
 
           if (res.ok) {
             upstreamRes = res;
             break;
-          } else if (res.status === 429 || res.status === 503) {
-            attemptLogs.push({ account: account.name, status: res.status, error: `Rate limited on ${upstreamUrl}` });
+          } else if (res.status === 429) {
+            const errText = await res.text();
+            if (!isGenuineRateLimit429(res, errText)) {
+              attemptLogs.push({
+                account: account.name,
+                status: 429,
+                error: `[Aborted Pool Rotation - Suspicious 429 without Retry-After/quota metadata on ${upstreamUrl}]: ${errText.slice(0, 300)}`,
+              });
+              abortPoolRotation = true;
+              break;
+            }
+            attemptLogs.push({ account: account.name, status: 429, error: `Rate limited on ${upstreamUrl}: ${errText.slice(0, 300)}` });
+            continue;
+          } else if (res.status === 503) {
+            const errText = await res.text();
+            attemptLogs.push({ account: account.name, status: 503, error: `Capacity error on ${upstreamUrl}: ${errText.slice(0, 300)}` });
             continue;
           } else {
             const errText = await res.text();
             attemptLogs.push({ account: account.name, status: res.status, error: errText.slice(0, 300) });
-            if (res.status === 400) break;
+            if (res.status === 400 || res.status === 404) break;
           }
         } catch (e: any) {
           attemptLogs.push({ account: account.name, status: 500, error: e.message || 'Connection error' });
@@ -291,6 +276,11 @@ export async function handleChatCompletions(req: NextRequest) {
         const hasRateLimit = attemptLogs.some(l => l.account === account.name && (l.status === 429 || l.status === 503));
         if (hasRateLimit) {
           account.cooldownUntil = Date.now() + 20000;
+        }
+        if (abortPoolRotation) break;
+        if (hasRateLimit) {
+          rateLimitAccountAttempts++;
+          if (rateLimitAccountAttempts >= MAX_429_ACCOUNT_FAILOVERS) break;
         }
         continue;
       }

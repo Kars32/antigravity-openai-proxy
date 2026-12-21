@@ -92,7 +92,6 @@ export const DEDICATED_ACCOUNTS: DedicatedAccountSpec[] = [
   { slug: 'dsnow3600', email: 'dsnow3600@gmail.com', envPrefix: 'ACCOUNT_DSNOW3600', aliases: ['dsnow3600', 'dsnow'] },
   { slug: 'agentblox40', email: 'agentblox40@gmail.com', envPrefix: 'ACCOUNT_AGENTBLOX40', aliases: ['agentblox40', 'agentblox'] },
   { slug: 'kars86120', email: 'kars86120@gmail.com', envPrefix: 'ACCOUNT_KARS86120', aliases: ['kars86120', 'kars80', 'kars8'] },
-  { slug: 'kars60928', email: 'kars60928@gmail.com', envPrefix: 'ACCOUNT_KARS60928', aliases: ['kars60928', 'kars60', 'kars6'] },
 ];
 
 const dedicatedAccountCache = new Map<string, AccountConfig>();

@@ -1,5 +1,14 @@
 import crypto from 'node:crypto';
-import { getAccounts, pickAccount, getAccessToken, getAntigravityHeaders, deriveDeterministicSessionId } from './antigravity';
+import {
+  getAccounts,
+  pickAccount,
+  getAccessToken,
+  getAntigravityHeaders,
+  deriveDeterministicSessionId,
+  type AccountConfig,
+  type DedicatedAccountSpec,
+} from './antigravity';
+import { recordAuditLog, sanitizeHeaders, pickResponseHeaders } from './auditLog';
 
 export const ALLOWED_IMAGE_MODEL = 'gemini-nano-banana-3';
 
@@ -90,8 +99,12 @@ export async function getImage(id: string): Promise<{ buffer: Buffer; mimeType: 
   return null;
 }
 
-export async function generateSingleImage(prompt: string): Promise<{ mimeType: string; b64Data: string }> {
-  const accounts = getAccounts();
+export async function generateSingleImage(
+  prompt: string,
+  dedicated?: { spec: DedicatedAccountSpec; account: AccountConfig },
+  clientMeta: { ip: string | null; country: string | null; userAgent: string | null } = { ip: null, country: null, userAgent: null }
+): Promise<{ mimeType: string; b64Data: string }> {
+  const accounts = dedicated ? [dedicated.account] : getAccounts();
   if (accounts.length === 0) {
     throw new Error('No Google CloudCode PA accounts configured in environment variables.');
   }
@@ -99,23 +112,47 @@ export async function generateSingleImage(prompt: string): Promise<{ mimeType: s
   let lastError: any = null;
 
   for (let attempt = 0; attempt < accounts.length; attempt++) {
-    const account = pickAccount();
+    const account = dedicated ? dedicated.account : pickAccount();
+    const accountSlug = dedicated?.spec.slug || account.name.split('@')[0].toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    const endpointLabel = dedicated ? `/a/${dedicated.spec.slug}/v1/images/generations` : '/v1/images/generations';
     let accessToken: string;
     try {
       accessToken = await getAccessToken(account);
     } catch (err: any) {
       lastError = err;
+      recordAuditLog({
+        accountSlug,
+        accountEmail: account.name,
+        endpoint: `${endpointLabel} (oauth/token)`,
+        upstreamUrl: 'https://oauth2.googleapis.com/token',
+        model: ALLOWED_IMAGE_MODEL,
+        wireModel: ALLOWED_IMAGE_MODEL,
+        stream: false,
+        requestHeaders: {},
+        clientMeta,
+        status: 500,
+        latencyMs: 0,
+        responseHeaders: {},
+        errorBody: err?.message || 'OAuth refresh error',
+      }).catch(() => {});
       continue;
     }
 
+    const sessionId = deriveDeterministicSessionId(
+      [],
+      dedicated ? { sessionId: `dedicated:${dedicated.spec.slug}:image:${prompt}` } : undefined,
+      undefined,
+      'image:' + prompt
+    );
+    const requestId = 'agent/' + Date.now() + '/' + crypto.randomUUID().slice(0, 8);
     const payload = {
       project: account.projectId || 'aicode-consumers',
-      requestId: 'agent/' + Date.now() + '/' + crypto.randomUUID().slice(0, 8),
+      requestId,
       userAgent: 'antigravity',
       requestType: 'agent',
       model: ALLOWED_IMAGE_MODEL,
       request: {
-        sessionId: deriveDeterministicSessionId([], undefined, undefined, 'image:' + prompt),
+        sessionId,
         contents: [
           {
             role: 'user',
@@ -129,24 +166,80 @@ export async function generateSingleImage(prompt: string): Promise<{ mimeType: s
     };
 
     for (const url of UPSTREAM_URLS) {
+      const reqHeaders = getAntigravityHeaders(accessToken, 'text/event-stream', ALLOWED_IMAGE_MODEL);
+      const start = Date.now();
       try {
         const res = await fetch(url, {
           method: 'POST',
-          headers: getAntigravityHeaders(accessToken, 'text/event-stream'),
+          headers: reqHeaders,
           body: JSON.stringify(payload),
         });
+        const latencyMs = Date.now() - start;
 
         if (res.status === 429 || res.status === 503) {
+          const errText = await res.text().catch(() => '');
           account.cooldownUntil = Date.now() + 20000;
           lastError = new Error(`Upstream ${res.status}: Account ${account.name} rate limited`);
-          break; // try next account in pool
+          recordAuditLog({
+            accountSlug,
+            accountEmail: account.name,
+            endpoint: endpointLabel,
+            upstreamUrl: url,
+            model: ALLOWED_IMAGE_MODEL,
+            wireModel: ALLOWED_IMAGE_MODEL,
+            stream: false,
+            sessionId,
+            requestId,
+            requestHeaders: sanitizeHeaders(reqHeaders),
+            clientMeta,
+            status: res.status,
+            latencyMs,
+            responseHeaders: pickResponseHeaders(res),
+            errorBody: errText,
+          }).catch(() => {});
+          break; // try next account in pool (none if dedicated)
         }
 
         if (!res.ok) {
           const errText = await res.text();
           lastError = new Error(`Upstream error ${res.status}: ${errText}`);
+          recordAuditLog({
+            accountSlug,
+            accountEmail: account.name,
+            endpoint: endpointLabel,
+            upstreamUrl: url,
+            model: ALLOWED_IMAGE_MODEL,
+            wireModel: ALLOWED_IMAGE_MODEL,
+            stream: false,
+            sessionId,
+            requestId,
+            requestHeaders: sanitizeHeaders(reqHeaders),
+            clientMeta,
+            status: res.status,
+            latencyMs,
+            responseHeaders: pickResponseHeaders(res),
+            errorBody: errText,
+          }).catch(() => {});
+          if (res.status === 400 || res.status === 403 || res.status === 404) break;
           continue; // try next URL
         }
+
+        recordAuditLog({
+          accountSlug,
+          accountEmail: account.name,
+          endpoint: endpointLabel,
+          upstreamUrl: url,
+          model: ALLOWED_IMAGE_MODEL,
+          wireModel: ALLOWED_IMAGE_MODEL,
+          stream: false,
+          sessionId,
+          requestId,
+          requestHeaders: sanitizeHeaders(reqHeaders),
+          clientMeta,
+          status: res.status,
+          latencyMs,
+          responseHeaders: pickResponseHeaders(res),
+        }).catch(() => {});
 
         const text = await res.text();
         const lines = text.split('\n');
@@ -171,8 +264,25 @@ export async function generateSingleImage(prompt: string): Promise<{ mimeType: s
             }
           } catch {}
         }
-      } catch (err) {
+      } catch (err: any) {
         lastError = err;
+        recordAuditLog({
+          accountSlug,
+          accountEmail: account.name,
+          endpoint: endpointLabel,
+          upstreamUrl: url,
+          model: ALLOWED_IMAGE_MODEL,
+          wireModel: ALLOWED_IMAGE_MODEL,
+          stream: false,
+          sessionId,
+          requestId,
+          requestHeaders: sanitizeHeaders(reqHeaders),
+          clientMeta,
+          status: 502,
+          latencyMs: Date.now() - start,
+          responseHeaders: {},
+          errorBody: err?.message || 'Network error',
+        }).catch(() => {});
       }
     }
   }
@@ -186,10 +296,12 @@ export interface ImageGenerationOptions {
   n?: number;
   size?: string;
   response_format?: 'b64_json' | 'url';
+  dedicated?: { spec: DedicatedAccountSpec; account: AccountConfig };
+  clientMeta?: { ip: string | null; country: string | null; userAgent: string | null };
 }
 
 export async function executeImageGeneration(options: ImageGenerationOptions, origin: string) {
-  const { prompt, model, n = 1, response_format = 'url' } = options;
+  const { prompt, model, n = 1, response_format = 'url', dedicated, clientMeta } = options;
 
   if (model && model.trim() !== ALLOWED_IMAGE_MODEL) {
     throw new Error(
@@ -198,7 +310,7 @@ export async function executeImageGeneration(options: ImageGenerationOptions, or
   }
 
   const count = Math.min(Math.max(1, n), 4);
-  const tasks = Array.from({ length: count }, () => generateSingleImage(prompt));
+  const tasks = Array.from({ length: count }, () => generateSingleImage(prompt, dedicated, clientMeta));
   const generatedImages = await Promise.all(tasks);
 
   const created = Math.floor(Date.now() / 1000);

@@ -80,6 +80,82 @@ export function isBannedAccount(name: string): boolean {
 let cachedAccounts: AccountConfig[] | null = null;
 let nextAccountIdx = 0;
 
+export interface DedicatedAccountSpec {
+  slug: string;
+  email: string;
+  envPrefix: string;
+  aliases: string[];
+}
+
+export const DEDICATED_ACCOUNTS: DedicatedAccountSpec[] = [
+  { slug: 'yashv0961', email: 'yashv0961@gmail.com', envPrefix: 'ACCOUNT_YASHV0961', aliases: ['yashv0961'] },
+  { slug: 'dsnow3600', email: 'dsnow3600@gmail.com', envPrefix: 'ACCOUNT_DSNOW3600', aliases: ['dsnow3600', 'dsnow'] },
+  { slug: 'agentblox40', email: 'agentblox40@gmail.com', envPrefix: 'ACCOUNT_AGENTBLOX40', aliases: ['agentblox40', 'agentblox'] },
+  { slug: 'kars86120', email: 'kars86120@gmail.com', envPrefix: 'ACCOUNT_KARS86120', aliases: ['kars86120', 'kars80', 'kars8'] },
+  { slug: 'kars60928', email: 'kars60928@gmail.com', envPrefix: 'ACCOUNT_KARS60928', aliases: ['kars60928', 'kars60', 'kars6'] },
+];
+
+const dedicatedAccountCache = new Map<string, AccountConfig>();
+
+export function resolveDedicatedAccountSpec(rawSlug?: string): DedicatedAccountSpec | null {
+  if (!rawSlug) return null;
+  const clean = rawSlug.trim().toLowerCase();
+  return (
+    DEDICATED_ACCOUNTS.find(
+      (s) => s.slug === clean || s.email.toLowerCase() === clean || s.aliases.includes(clean)
+    ) || null
+  );
+}
+
+/**
+ * Resolves strictly ONE isolated AccountConfig for a dedicated `/a/<slug>/...` endpoint.
+ * Never merges with or falls back to any other account in the environment.
+ */
+export function resolveDedicatedAccount(rawSlug?: string): { spec: DedicatedAccountSpec; account: AccountConfig } | null {
+  const spec = resolveDedicatedAccountSpec(rawSlug);
+  if (!spec) return null;
+
+  const existing = dedicatedAccountCache.get(spec.slug);
+  if (existing && existing.refreshToken) {
+    return { spec, account: existing };
+  }
+
+  // 1. Prefer dedicated env var (e.g. ACCOUNT_YASHV0961_REFRESH_TOKEN)
+  let token = (process.env[`${spec.envPrefix}_REFRESH_TOKEN`] || '').trim();
+  let projectId = (process.env[`${spec.envPrefix}_PROJECT_ID`] || '').trim();
+  let name = (process.env[`${spec.envPrefix}_NAME`] || spec.email).trim();
+
+  // 2. Otherwise match strictly by exact email inside ACCOUNT_1..20 (ignoring BANNED_ACCOUNTS only on explicit per-account route)
+  if (!token) {
+    for (let i = 1; i <= 20; i++) {
+      const slotName = (process.env[`ACCOUNT_${i}_NAME`] || '').trim();
+      const slotToken = (process.env[`ACCOUNT_${i}_REFRESH_TOKEN`] || '').trim();
+      if (!slotToken) continue;
+      if (slotName.toLowerCase() === spec.email.toLowerCase()) {
+        token = slotToken;
+        name = slotName;
+        projectId = (process.env[`ACCOUNT_${i}_PROJECT_ID`] || '').trim();
+        break;
+      }
+    }
+  }
+
+  if (!token) return null;
+
+  const account: AccountConfig = {
+    id: `dedicated_${spec.slug}`,
+    name,
+    refreshToken: token,
+    projectId: projectId || 'aicode-consumers',
+    accessToken: null,
+    expiresAt: 0,
+    cooldownUntil: 0,
+    failCount: 0,
+  };
+  dedicatedAccountCache.set(spec.slug, account);
+  return { spec, account };
+}
+
 export function getAccounts(): AccountConfig[] {
   if (cachedAccounts && cachedAccounts.length > 0) return cachedAccounts;
 

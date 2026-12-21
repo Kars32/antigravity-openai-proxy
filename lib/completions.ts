@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest, NextResponse, after } from 'next/server';
 import crypto from 'node:crypto';
 import {
   getAccounts,
@@ -7,6 +7,9 @@ import {
   transformOpenAIToAntigravity,
   getAntigravityHeaders,
   deriveDeterministicSessionId,
+  resolveDedicatedAccount,
+  resolveDedicatedAccountSpec,
+  DEDICATED_ACCOUNTS,
 } from './antigravity';
 import { resolveModel } from './models';
 import {
@@ -14,6 +17,23 @@ import {
   recordGroundingMetadata,
   formatGroundingMarkdown
 } from './tools';
+import {
+  recordAuditLog,
+  analyzePromptForensics,
+  extractClientMeta,
+  sanitizeHeaders,
+  pickResponseHeaders,
+} from './auditLog';
+
+function scheduleAudit(entry: Parameters<typeof recordAuditLog>[0]) {
+  const task = () => recordAuditLog(entry).catch(() => {});
+  try {
+    if (typeof after === 'function') after(task);
+    else task();
+  } catch {
+    task();
+  }
+}
 
 const UPSTREAM_URLS = [
   'https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse',
@@ -91,13 +111,15 @@ async function executeSearchQueryInternal(
   return { summary: '', sources: '' };
 }
 
-export function checkAuth(req: NextRequest): boolean {
-  const proxyKey = process.env.PROXY_API_KEY;
+export function checkAuth(req: NextRequest, dedicatedSlug?: string): boolean {
+  const spec = dedicatedSlug ? resolveDedicatedAccountSpec(dedicatedSlug) : null;
+  const scopedKey = spec ? process.env[`PROXY_API_KEY_${spec.slug.toUpperCase()}`]?.trim() : undefined;
+  const proxyKey = scopedKey || process.env.PROXY_API_KEY?.trim();
   if (!proxyKey) return true;
   const authHeader = req.headers.get('authorization') || '';
   const customKey = req.headers.get('api-key') || req.headers.get('x-api-key') || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : customKey.trim();
-  return token === proxyKey.trim();
+  return token === proxyKey;
 }
 
 export async function handleOptions() {
@@ -111,8 +133,12 @@ export async function handleOptions() {
   });
 }
 
-export async function handleChatCompletions(req: NextRequest) {
-  if (!checkAuth(req)) {
+export async function handleChatCompletions(
+  req: NextRequest,
+  options?: { dedicatedAccountSlug?: string }
+) {
+  const requestedSlug = options?.dedicatedAccountSlug;
+  if (!checkAuth(req, requestedSlug)) {
     return NextResponse.json(
       { error: { message: 'Unauthorized. Invalid or missing API key.', type: 'invalid_request_error', code: 401 } },
       { status: 401, headers: { 'Access-Control-Allow-Origin': '*' } }
@@ -154,7 +180,32 @@ export async function handleChatCompletions(req: NextRequest) {
   }
 
   const stream = body.stream === true;
-  const accounts = getAccounts();
+  let dedicatedSpec: { slug: string; email: string } | null = null;
+  let accounts: ReturnType<typeof getAccounts>;
+
+  if (requestedSlug) {
+    const dedicated = resolveDedicatedAccount(requestedSlug);
+    if (!dedicated) {
+      return NextResponse.json(
+        {
+          error: {
+            message: `[Dedicated Account Not Found]: '${requestedSlug}' is either unknown or missing its refresh token env var. Valid slugs: ${DEDICATED_ACCOUNTS.map(d => d.slug).join(', ')}.`,
+            type: 'configuration_error',
+            code: 404,
+          },
+        },
+        { status: 404, headers: { 'Access-Control-Allow-Origin': '*' } }
+      );
+    }
+    dedicatedSpec = dedicated.spec;
+    accounts = [dedicated.account];
+  } else {
+    accounts = getAccounts();
+  }
+
+  const clientMeta = extractClientMeta(req.headers);
+  const promptForensics = analyzePromptForensics(body);
+  const endpointLabel = dedicatedSpec ? `/a/${dedicatedSpec.slug}/v1/chat/completions` : '/v1/chat/completions';
 
   if (accounts.length === 0) {
     return NextResponse.json(
@@ -227,27 +278,75 @@ export async function handleChatCompletions(req: NextRequest) {
   let abortPoolRotation = false;
 
   for (const account of accountsToTry) {
+    const accountSlug = dedicatedSpec?.slug || account.name.split('@')[0].toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    const isolatedSessionSeed = dedicatedSpec
+      ? `dedicated:${dedicatedSpec.slug}:${clientSessionId || ''}`
+      : clientSessionId;
     try {
       const accessToken = await getAccessToken(account);
       const envelope = transformOpenAIToAntigravity(body, resolved, account.projectId || 'aicode-consumers', {
-        sessionId: clientSessionId,
+        sessionId: isolatedSessionSeed,
       });
 
       let upstreamRes: Response | null = null;
+      let activeUpstreamUrl = UPSTREAM_URLS[0];
+      let activeReqHeaders: Record<string, string> = {};
+      let activeReqStart = Date.now();
       for (const upstreamUrl of UPSTREAM_URLS) {
         try {
+          activeUpstreamUrl = upstreamUrl;
+          activeReqHeaders = getAntigravityHeaders(accessToken, 'text/event-stream', envelope.model);
+          activeReqStart = Date.now();
           const res = await fetch(upstreamUrl, {
             method: 'POST',
-            headers: getAntigravityHeaders(accessToken, 'text/event-stream', envelope.model),
+            headers: activeReqHeaders,
             body: JSON.stringify(envelope),
           });
+          const latencyMs = Date.now() - activeReqStart;
 
           if (res.ok) {
             upstreamRes = res;
+            scheduleAudit({
+              accountSlug,
+              accountEmail: account.name,
+              endpoint: endpointLabel,
+              upstreamUrl,
+              model: modelId,
+              wireModel: envelope.model,
+              stream,
+              sessionId: envelope.request?.sessionId,
+              requestId: envelope.requestId,
+              requestHeaders: sanitizeHeaders(activeReqHeaders),
+              clientMeta,
+              promptForensics,
+              status: res.status,
+              latencyMs,
+              responseHeaders: pickResponseHeaders(res),
+            });
             break;
           } else if (res.status === 429) {
             const errText = await res.text();
-            if (!isGenuineRateLimit429(res, errText)) {
+            const trapFlagged = !isGenuineRateLimit429(res, errText);
+            scheduleAudit({
+              accountSlug,
+              accountEmail: account.name,
+              endpoint: endpointLabel,
+              upstreamUrl,
+              model: modelId,
+              wireModel: envelope.model,
+              stream,
+              sessionId: envelope.request?.sessionId,
+              requestId: envelope.requestId,
+              requestHeaders: sanitizeHeaders(activeReqHeaders),
+              clientMeta,
+              promptForensics,
+              status: 429,
+              latencyMs,
+              responseHeaders: pickResponseHeaders(res),
+              trapFlagged,
+              errorBody: errText,
+            });
+            if (trapFlagged) {
               attemptLogs.push({
                 account: account.name,
                 status: 429,
@@ -260,14 +359,68 @@ export async function handleChatCompletions(req: NextRequest) {
             continue;
           } else if (res.status === 503) {
             const errText = await res.text();
+            scheduleAudit({
+              accountSlug,
+              accountEmail: account.name,
+              endpoint: endpointLabel,
+              upstreamUrl,
+              model: modelId,
+              wireModel: envelope.model,
+              stream,
+              sessionId: envelope.request?.sessionId,
+              requestId: envelope.requestId,
+              requestHeaders: sanitizeHeaders(activeReqHeaders),
+              clientMeta,
+              promptForensics,
+              status: 503,
+              latencyMs,
+              responseHeaders: pickResponseHeaders(res),
+              errorBody: errText,
+            });
             attemptLogs.push({ account: account.name, status: 503, error: `Capacity error on ${upstreamUrl}: ${errText.slice(0, 300)}` });
             continue;
           } else {
             const errText = await res.text();
+            scheduleAudit({
+              accountSlug,
+              accountEmail: account.name,
+              endpoint: endpointLabel,
+              upstreamUrl,
+              model: modelId,
+              wireModel: envelope.model,
+              stream,
+              sessionId: envelope.request?.sessionId,
+              requestId: envelope.requestId,
+              requestHeaders: sanitizeHeaders(activeReqHeaders),
+              clientMeta,
+              promptForensics,
+              status: res.status,
+              latencyMs,
+              responseHeaders: pickResponseHeaders(res),
+              errorBody: errText,
+            });
             attemptLogs.push({ account: account.name, status: res.status, error: errText.slice(0, 300) });
-            if (res.status === 400 || res.status === 404) break;
+            if (res.status === 400 || res.status === 403 || res.status === 404) break;
           }
         } catch (e: any) {
+          scheduleAudit({
+            accountSlug,
+            accountEmail: account.name,
+            endpoint: endpointLabel,
+            upstreamUrl,
+            model: modelId,
+            wireModel: envelope.model,
+            stream,
+            sessionId: envelope.request?.sessionId,
+            requestId: envelope.requestId,
+            requestHeaders: sanitizeHeaders(activeReqHeaders),
+            clientMeta,
+            promptForensics,
+            status: 502,
+            latencyMs: Date.now() - activeReqStart,
+            responseHeaders: {},
+            errorBody: e?.message || 'Connection error',
+          });
           attemptLogs.push({ account: account.name, status: 500, error: e.message || 'Connection error' });
         }
       }
@@ -853,6 +1006,22 @@ export async function handleChatCompletions(req: NextRequest) {
         }
       );
     } catch (err: any) {
+      scheduleAudit({
+        accountSlug,
+        accountEmail: account.name,
+        endpoint: `${endpointLabel} (oauth/exec)`,
+        upstreamUrl: 'https://oauth2.googleapis.com/token',
+        model: modelId,
+        wireModel: resolved.wireModel,
+        stream,
+        requestHeaders: {},
+        clientMeta,
+        promptForensics,
+        status: 500,
+        latencyMs: 0,
+        responseHeaders: {},
+        errorBody: err?.message || 'Execution error',
+      });
       attemptLogs.push({ account: account.name, status: 500, error: err.message || 'Execution error' });
     }
   }

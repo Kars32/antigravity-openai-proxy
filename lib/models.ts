@@ -7,65 +7,119 @@ export interface ModelSpec {
   tier: string;
   speed: string;
   contextWindow: number;
+  maxOutputTokens?: number;
   useThinkingLevel?: boolean;
+  isWebSearch?: boolean;
+  capabilities?: {
+    thinking: boolean;
+    thinking_levels?: string[];
+    google_search: boolean;
+    function_calling: boolean;
+    vision: boolean;
+    audio: boolean;
+    video: boolean;
+    youtube_url: boolean;
+    documents: boolean;
+  };
 }
 
+const HELIUM_CAPABILITIES = {
+  thinking: true,
+  thinking_levels: ['low', 'medium', 'high', 'xhigh'],
+  google_search: true,
+  function_calling: true,
+  vision: true,
+  audio: true,
+  video: true,
+  youtube_url: true,
+  documents: true,
+};
+
 export const GOOGLE_SUPPORTED_MODELS: ModelSpec[] = [
-  // 1. Gemini 4 Helium (CloudCode PA wire ID: gemini-helium-{tier})
+  // 1. Gemini 4 Helium (CloudCode PA wire ID: gemini-helium-{tier}) — web search + full modalities enabled by default
   {
     id: 'gemini-4-helium',
     name: 'Gemini 4 Helium',
     wireModel: 'gemini-helium-medium',
     defaultThinkingBudget: 0,
-    description: 'Google Gemini 4 Helium with configurable thinkingLevel (low, medium, high, xhigh).',
+    description: 'Google Gemini 4 Helium with native Google Search grounding, thinkingLevel (low/medium/high/xhigh), tool calling, 256K output, and full multimodal inputs (images, audio, video, YouTube URLs, PDF/Office docs).',
     tier: 'Gemini 4',
     speed: 'Balanced',
     contextWindow: 1048576,
+    maxOutputTokens: 262144,
     useThinkingLevel: true,
+    isWebSearch: true,
+    capabilities: HELIUM_CAPABILITIES,
   },
   {
     id: 'gemini-4-helium-low',
     name: 'Gemini 4 Helium (Low)',
     wireModel: 'gemini-helium-low',
     defaultThinkingBudget: 0,
-    description: 'Google Gemini 4 Helium with low thinkingLevel.',
+    description: 'Google Gemini 4 Helium (low thinkingLevel) with native Google Search grounding and full multimodal inputs.',
     tier: 'Low',
     speed: 'Fast',
     contextWindow: 1048576,
+    maxOutputTokens: 262144,
     useThinkingLevel: true,
+    isWebSearch: true,
+    capabilities: HELIUM_CAPABILITIES,
   },
   {
     id: 'gemini-4-helium-medium',
     name: 'Gemini 4 Helium (Medium)',
     wireModel: 'gemini-helium-medium',
     defaultThinkingBudget: 0,
-    description: 'Google Gemini 4 Helium with medium thinkingLevel.',
+    description: 'Google Gemini 4 Helium (medium thinkingLevel) with native Google Search grounding and full multimodal inputs.',
     tier: 'Medium',
     speed: 'Balanced',
     contextWindow: 1048576,
+    maxOutputTokens: 262144,
     useThinkingLevel: true,
+    isWebSearch: true,
+    capabilities: HELIUM_CAPABILITIES,
   },
   {
     id: 'gemini-4-helium-high',
     name: 'Gemini 4 Helium (High)',
     wireModel: 'gemini-helium-high',
     defaultThinkingBudget: 0,
-    description: 'Google Gemini 4 Helium with high thinkingLevel.',
+    description: 'Google Gemini 4 Helium (high thinkingLevel) with native Google Search grounding and full multimodal inputs.',
     tier: 'High',
     speed: 'Deep',
     contextWindow: 1048576,
+    maxOutputTokens: 262144,
     useThinkingLevel: true,
+    isWebSearch: true,
+    capabilities: HELIUM_CAPABILITIES,
   },
   {
     id: 'gemini-4-helium-xhigh',
     name: 'Gemini 4 Helium (XHigh)',
     wireModel: 'gemini-helium-xhigh',
     defaultThinkingBudget: 0,
-    description: 'Google Gemini 4 Helium with xhigh thinkingLevel.',
+    description: 'Google Gemini 4 Helium (xhigh thinkingLevel) with native Google Search grounding and full multimodal inputs.',
     tier: 'XHigh',
     speed: 'Deep',
     contextWindow: 1048576,
+    maxOutputTokens: 262144,
     useThinkingLevel: true,
+    isWebSearch: true,
+    capabilities: HELIUM_CAPABILITIES,
+  },
+  {
+    id: 'gemini-4-helium-search',
+    name: 'Gemini 4 Helium (Search)',
+    wireModel: 'gemini-helium-medium',
+    defaultThinkingBudget: 0,
+    description: 'Explicit alias for Gemini 4 Helium with native Google Search grounding and full multimodal inputs.',
+    tier: 'Search',
+    speed: 'Balanced',
+    contextWindow: 1048576,
+    maxOutputTokens: 262144,
+    useThinkingLevel: true,
+    isWebSearch: true,
+    capabilities: HELIUM_CAPABILITIES,
   },
 
   // 2. Gemini 4 Hydrogen (CloudCode PA wire ID: gemini-4-hydrogen-{tier})

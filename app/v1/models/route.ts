@@ -30,6 +30,9 @@ export async function GET(req: NextRequest) {
     permission: [],
     root: m.wireModel,
     parent: null,
+    input_token_limit: m.contextWindow,
+    ...(m.maxOutputTokens ? { output_token_limit: m.maxOutputTokens } : {}),
+    ...(m.capabilities ? { capabilities: m.capabilities } : {}),
   }));
 
   return NextResponse.json(

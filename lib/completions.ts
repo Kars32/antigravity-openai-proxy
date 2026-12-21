@@ -45,12 +45,13 @@ async function executeSearchQueryInternal(
     project: projectId || 'aicode-consumers',
     requestId: 'agent/' + Date.now() + '/' + crypto.randomUUID().slice(0, 8),
     userAgent: 'antigravity',
-    requestType: 'agent',
-    model: 'gemini-3.8-flash-tiered',
+    requestType: 'AGENT_REQUEST_TYPE_UNSPECIFIED',
+    model: 'gemini-helium-low',
     request: {
       sessionId: effectiveSessionId,
       contents: [{ role: 'user', parts: [{ text: `Search Google for: ${query}. Summarize the key facts concisely and accurately.` }] }],
-      tools: [{ googleSearch: {} }]
+      tools: [{ googleSearch: {} }],
+      generationConfig: { thinkingConfig: { thinkingLevel: 'low', includeThoughts: false } },
     }
   };
 
@@ -58,7 +59,7 @@ async function executeSearchQueryInternal(
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: getAntigravityHeaders(accessToken, 'text/event-stream'),
+        headers: getAntigravityHeaders(accessToken, 'text/event-stream', envelope.model),
         body: JSON.stringify(envelope),
       });
 
@@ -499,7 +500,7 @@ export async function handleChatCompletions(req: NextRequest) {
                   try {
                     const sRes = await fetch(upstreamUrl, {
                       method: 'POST',
-                      headers: getAntigravityHeaders(accessToken, 'text/event-stream'),
+                      headers: getAntigravityHeaders(accessToken, 'text/event-stream', subEnvelope.model),
                       body: JSON.stringify(subEnvelope),
                     });
                     if (sRes.ok) {
@@ -750,7 +751,7 @@ export async function handleChatCompletions(req: NextRequest) {
               try {
                 const subRes = await fetch(upstreamUrl, {
                   method: 'POST',
-                  headers: getAntigravityHeaders(accessToken, 'text/event-stream'),
+                  headers: getAntigravityHeaders(accessToken, 'text/event-stream', subEnvelope.model),
                   body: JSON.stringify(subEnvelope),
                 });
 

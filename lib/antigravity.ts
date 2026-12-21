@@ -271,6 +271,7 @@ export function normalizeMimeType(formatOrMime?: string, defaultType: string = '
   const MIME_MAP: Record<string, string> = {
     // Audio
     mp3: 'audio/mp3',
+    mpga: 'audio/mpeg',
     wav: 'audio/wav',
     wave: 'audio/wav',
     ogg: 'audio/ogg',
@@ -279,6 +280,9 @@ export function normalizeMimeType(formatOrMime?: string, defaultType: string = '
     aac: 'audio/aac',
     m4a: 'audio/m4a',
     flac: 'audio/flac',
+    amr: 'audio/amr',
+    l16: 'audio/l16',
+    pcm: 'audio/l16',
     webm: 'audio/webm',
     weba: 'audio/webm',
     mp4a: 'audio/mp4',
@@ -309,18 +313,37 @@ export function normalizeMimeType(formatOrMime?: string, defaultType: string = '
     tif: 'image/tiff',
     svg: 'image/svg+xml',
     ico: 'image/x-icon',
+    avif: 'image/avif',
     heic: 'image/heic',
     heif: 'image/heif',
 
-    // Document & Text
+    // Document, Office & Code
     pdf: 'application/pdf',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    dotx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.template',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    odt: 'application/vnd.oasis.opendocument.text',
+    ods: 'application/vnd.oasis.opendocument.spreadsheet',
+    odp: 'application/vnd.oasis.opendocument.presentation',
+    rtf: 'application/rtf',
     txt: 'text/plain',
     csv: 'text/csv',
     json: 'application/json',
-    xml: 'application/xml',
+    xml: 'text/xml',
     html: 'text/html',
     htm: 'text/html',
+    css: 'text/css',
     md: 'text/markdown',
+    js: 'text/javascript',
+    mjs: 'text/javascript',
+    ts: 'text/x-typescript',
+    tsx: 'text/x-typescript',
+    py: 'text/x-python',
+    ipynb: 'application/x-ipynb+json',
   };
 
   return MIME_MAP[clean] || `application/${clean}`;
@@ -394,6 +417,42 @@ export function extractMultimodalInlineData(part: any): { mimeType: string; data
     if (parsed) {
       return parsed;
     }
+  }
+
+  return null;
+}
+
+const YOUTUBE_URL_RE = /^https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?|shorts\/|live\/|embed\/)|youtu\.be\/)/i;
+
+/**
+ * Extracts Gemini native `fileData` parts (e.g. YouTube URLs or direct Gemini file_data pass-through).
+ */
+export function extractMultimodalFileData(part: any): { mimeType: string; fileUri: string } | null {
+  if (!part || typeof part !== 'object') return null;
+
+  const fd = part.fileData || part.file_data;
+  if (fd && typeof (fd.fileUri || fd.file_uri) === 'string') {
+    const fileUri = String(fd.fileUri || fd.file_uri).trim();
+    if (fileUri) {
+      const mimeType = normalizeMimeType(
+        fd.mimeType || fd.mime_type,
+        YOUTUBE_URL_RE.test(fileUri) ? 'video/vnd.youtube.yt' : 'application/octet-stream'
+      );
+      return { mimeType, fileUri };
+    }
+  }
+
+  const rawUrl =
+    (typeof part.video_url === 'string' ? part.video_url : part.video_url?.url) ||
+    (typeof part.file_url === 'string' ? part.file_url : part.file_url?.url) ||
+    (typeof part.document_url === 'string' ? part.document_url : part.document_url?.url) ||
+    (typeof part.url === 'string' ? part.url : undefined);
+
+  if (typeof rawUrl === 'string' && YOUTUBE_URL_RE.test(rawUrl.trim())) {
+    return {
+      mimeType: 'video/vnd.youtube.yt',
+      fileUri: rawUrl.trim(),
+    };
   }
 
   return null;
@@ -622,7 +681,7 @@ export function transformOpenAIToAntigravity(
           continue;
         }
 
-        // 2. Multimodal media part (Audio, Video, Images, PDF Documents)
+        // 2. Multimodal media part (Audio, Video, Images, Office/PDF Documents, YouTube URLs, fileData)
         const media = extractMultimodalInlineData(part);
         if (media) {
           parts.push({
@@ -631,6 +690,11 @@ export function transformOpenAIToAntigravity(
               data: media.data,
             },
           });
+          continue;
+        }
+        const fileData = extractMultimodalFileData(part);
+        if (fileData) {
+          parts.push({ fileData });
           continue;
         }
       }
@@ -750,8 +814,18 @@ export function transformOpenAIToAntigravity(
     safetySettings: UNRESTRICTED_SAFETY_SETTINGS,
   };
 
-  const isWebSearch = isWebSearchRequested(body, body.model, resolved);
-  const isClaude = (resolved.wireModel || '').startsWith('claude-');
+  const isHeliumModel = activeWireModel.startsWith('gemini-helium-');
+  const webSearchExplicitlyDisabled =
+    body.web_search === false ||
+    body.web_search === 'false' ||
+    body.search === false ||
+    body.search === 'false' ||
+    body.grounding === false ||
+    body.grounding === 'false';
+  const isWebSearch =
+    isWebSearchRequested(body, body.model, resolved) ||
+    (isHeliumModel && !webSearchExplicitlyDisabled);
+  const isClaude = activeWireModel.startsWith('claude-');
   const googleTools = transformOpenAIToolsToGoogle(body.tools) || [];
   const hasFunctionDecls = googleTools.some((t: any) => Array.isArray(t.functionDeclarations) && t.functionDeclarations.length > 0);
 

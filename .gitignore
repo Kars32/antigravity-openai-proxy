@@ -23,6 +23,7 @@ lib/*.js
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+*.log
 
 # Local environment files (NEVER commit secrets)
 .env
